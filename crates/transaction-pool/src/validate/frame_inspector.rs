@@ -10,16 +10,13 @@ use alloy_eips::eip8141::{
 };
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
+    constants::FRAMEPARAM_EXECUTION_GAS_USED,
     evm::AccountInfo,
     interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
-    precompiles::SECP256K1_ECRECOVER,
     DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
 use std::collections::BTreeSet;
-
-// `FRAMEPARAM` selector for the execution gas a frame used.
-const FRAMEPARAM_EXECUTION_GAS_USED: U256 = U256::from_limbs([0x0a, 0, 0, 0]);
 
 /// Enforces public validation-prefix policy independently of consensus execution.
 ///
@@ -182,6 +179,38 @@ impl FrameValidationInspector {
         true
     }
 
+    // Keeps a VERIFY frame from depending on other accounts or on gas metering.
+    // Calls are checked at the opcode because one that fails early never reaches `call`.
+    fn check_verify_step<T: EvmTypes>(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        match interp.opcode() {
+            op::EXTCODESIZE | op::EXTCODECOPY | op::EXTCODEHASH => {
+                self.reject("account code read outside deploy frame")
+            }
+            op::GAS
+                if interp.original_bytecode_slice().get(interp.pc() + 1) !=
+                    Some(&op::STATICCALL) =>
+            {
+                self.reject("GAS must immediately precede a STATICCALL")
+            }
+            op::CALL | op::CALLCODE | op::DELEGATECALL => {
+                self.reject("call other than STATICCALL outside deploy frame")
+            }
+            op::STATICCALL => {
+                if let Some(target) = interp.stack().peek(1) &&
+                    !interp.host().is_pure_precompile(&Address::from_word(target.into()))
+                {
+                    self.reject("STATICCALL to other than a stateless precompile")
+                }
+            }
+            op::FRAMEPARAM
+                if interp.stack().peek(1) == Some(U256::from(FRAMEPARAM_EXECUTION_GAS_USED)) =>
+            {
+                self.reject("execution gas used read in validation prefix")
+            }
+            _ => {}
+        }
+    }
+
     fn rejected<T: EvmTypes>(&self, message: &Message<T>) -> Option<MessageResult<T>> {
         (self.error.is_some() || self.database_error.is_some()).then(|| {
             let mut gas = GasTracker::new_isolated(message.gas_limit, message.reservoir);
@@ -256,33 +285,13 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             }
             0x42 if !expiry_timestamp => self.reject("TIMESTAMP outside canonical expiry verifier"),
             0x4b => self.reject("SLOTNUM in validation prefix"),
-            0x5a => {
-                let next = interp.original_bytecode_slice().get(interp.pc() + 1);
-                if !deploying && next != Some(&op::STATICCALL) {
-                    self.reject("GAS must immediately precede a STATICCALL")
-                } else if !matches!(next, Some(0xf1 | 0xf2 | 0xf4 | 0xfa)) {
-                    self.reject("GAS must immediately precede a call")
-                }
-            }
-            op::CALL | op::CALLCODE | op::DELEGATECALL if !deploying => {
-                self.reject("call other than STATICCALL outside deploy frame")
-            }
-            // Checked here because a call that fails early never reaches `call`.
-            op::STATICCALL if !deploying => {
-                if let Some(word) = interp.stack().peek(1) {
-                    let target = Address::from_word(word.into());
-                    // EIP-8151 makes ECRECOVER read the signer's account.
-                    if target == SECP256K1_ECRECOVER::<T>().address() ||
-                        !interp.host().precompiles().contains(&target)
-                    {
-                        self.reject("STATICCALL to other than a stateless precompile")
-                    }
-                }
-            }
-            op::FRAMEPARAM
-                if !deploying && interp.stack().peek(1) == Some(FRAMEPARAM_EXECUTION_GAS_USED) =>
+            0x5a if deploying &&
+                !matches!(
+                    interp.original_bytecode_slice().get(interp.pc() + 1),
+                    Some(0xf1 | 0xf2 | 0xf4 | 0xfa)
+                ) =>
             {
-                self.reject("execution gas used read in validation prefix")
+                self.reject("GAS must immediately precede a call")
             }
             0xf0 | 0xf5 | 0xf6 if !deploying => {
                 self.reject("code installation outside deploy frame")
@@ -300,15 +309,13 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
                     self.storage.insert((address, slot));
                 }
             }
-            0x3b | 0x3c | 0x3f if !deploying => {
-                self.reject("account code read outside deploy frame")
-            }
-            0x3b | 0x3c | 0x3f => {
+            0x3b | 0x3c | 0x3f if deploying => {
                 if let Some(word) = interp.stack().peek(0) {
                     let address = Address::from_word(word.into());
                     self.check_code(interp.host(), address, address == self.sender, false);
                 }
             }
+            _ if !deploying => self.check_verify_step(interp),
             _ => {}
         }
         if self.error.is_some() || self.database_error.is_some() {
@@ -399,7 +406,7 @@ mod tests {
         env::BlockEnvExt,
         ethereum::{ethereum_tx_registry, TxEnvelope},
         evm::{Database, Db, InMemoryDB},
-        precompiles::SHA256,
+        precompiles::{SECP256K1_ECRECOVER, SHA256},
         registry::{FrameTransactionError, HandlerError},
         BaseEvmTypes, Precompiles, SpecId,
     };
