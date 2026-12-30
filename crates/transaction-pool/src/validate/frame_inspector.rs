@@ -5,17 +5,21 @@ use super::{
     frame_state::{FrameDependencies, FrameSignerDependency},
 };
 use alloy_eips::eip8141::{
-    Frame, FrameReceipt, FrameStatus, DEFAULT_ACCOUNT, DEFAULT_ACCOUNT_KEY_SLOT, EXPIRY_VERIFIER,
-    EXPIRY_VERIFIER_RUNTIME,
+    is_protocol_verifier, Frame, FrameReceipt, FrameStatus, DEFAULT_ACCOUNT,
+    DEFAULT_ACCOUNT_KEY_SLOT, EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME,
 };
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
     evm::AccountInfo,
     interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
+    precompiles::SECP256K1_ECRECOVER,
     DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
 use std::collections::BTreeSet;
+
+// `FRAMEPARAM` selector for the execution gas a frame used.
+const FRAMEPARAM_EXECUTION_GAS_USED: U256 = U256::from_limbs([0x0a, 0, 0, 0]);
 
 /// Enforces public validation-prefix policy independently of consensus execution.
 ///
@@ -26,8 +30,6 @@ pub struct FrameValidationInspector {
     sender: Address,
     policy: FrameValidationPolicy,
     current_frame: Option<usize>,
-    current_proof: bool,
-    started: bool,
     error: Option<&'static str>,
     database_error: Option<DatabaseError>,
     accounts: BTreeSet<Address>,
@@ -45,8 +47,6 @@ impl FrameValidationInspector {
             sender,
             policy,
             current_frame: None,
-            current_proof: false,
-            started: false,
             error: None,
             database_error: None,
             accounts: BTreeSet::new(),
@@ -66,13 +66,6 @@ impl FrameValidationInspector {
     /// Returns a state-read failure, which takes precedence over policy or execution failures.
     pub const fn database_error(&self) -> Option<&DatabaseError> {
         self.database_error.as_ref()
-    }
-
-    /// Returns `true` once any frame has started executing.
-    ///
-    /// Native protocol proofs are checked before the first frame starts.
-    pub const fn started(&self) -> bool {
-        self.started
     }
 
     /// Returns the canonical expiry deadline, if representable as a block timestamp.
@@ -145,9 +138,7 @@ impl FrameValidationInspector {
         allow_empty: bool,
         sender_entry: bool,
     ) -> bool {
-        if host.precompiles().contains(&address) ||
-            (self.current_proof && alloy_eips::eip8141::is_protocol_verifier(address))
-        {
+        if host.precompiles().contains(&address) {
             return true
         }
         self.code.insert(address);
@@ -174,7 +165,7 @@ impl FrameValidationInspector {
                 }
             },
         };
-        if sender_entry && !self.current_proof && code.eip7702_address() == Some(DEFAULT_ACCOUNT) {
+        if sender_entry && code.eip7702_address() == Some(DEFAULT_ACCOUNT) {
             if code.is_ecdsa_disabled() {
                 self.keyed_default_account = Some(address);
             }
@@ -209,12 +200,8 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
 
     fn frame_start(&mut self, index: usize, frame: &Frame, host: &mut Evm<'_, T>) {
         self.current_frame = Some(index);
-        self.started = true;
-        self.current_proof = frame.mode == alloy_eips::eip8141::FrameMode::Proof;
         let target = frame.target_address().unwrap_or(self.sender);
-        if !host.precompiles().contains(&target) &&
-            !(self.current_proof && alloy_eips::eip8141::is_protocol_verifier(target))
-        {
+        if !host.precompiles().contains(&target) && !is_protocol_verifier(target) {
             self.code.insert(target);
         }
         if index >= self.policy.prefix_end {
@@ -244,7 +231,6 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
         }
         self.keyed_default_account = None;
         self.current_frame = None;
-        self.current_proof = false;
     }
 
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
@@ -270,13 +256,33 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             }
             0x42 if !expiry_timestamp => self.reject("TIMESTAMP outside canonical expiry verifier"),
             0x4b => self.reject("SLOTNUM in validation prefix"),
-            0x5a if !self.current_proof &&
-                !matches!(
-                    interp.original_bytecode_slice().get(interp.pc() + 1),
-                    Some(0xf1 | 0xf2 | 0xf4 | 0xfa)
-                ) =>
+            0x5a => {
+                let next = interp.original_bytecode_slice().get(interp.pc() + 1);
+                if !deploying && next != Some(&op::STATICCALL) {
+                    self.reject("GAS must immediately precede a STATICCALL")
+                } else if !matches!(next, Some(0xf1 | 0xf2 | 0xf4 | 0xfa)) {
+                    self.reject("GAS must immediately precede a call")
+                }
+            }
+            op::CALL | op::CALLCODE | op::DELEGATECALL if !deploying => {
+                self.reject("call other than STATICCALL outside deploy frame")
+            }
+            // Checked here because a call that fails early never reaches `call`.
+            op::STATICCALL if !deploying => {
+                if let Some(word) = interp.stack().peek(1) {
+                    let target = Address::from_word(word.into());
+                    // EIP-8151 makes ECRECOVER read the signer's account.
+                    if target == SECP256K1_ECRECOVER::<T>().address() ||
+                        !interp.host().precompiles().contains(&target)
+                    {
+                        self.reject("STATICCALL to other than a stateless precompile")
+                    }
+                }
+            }
+            op::FRAMEPARAM
+                if !deploying && interp.stack().peek(1) == Some(FRAMEPARAM_EXECUTION_GAS_USED) =>
             {
-                self.reject("GAS must immediately precede a call")
+                self.reject("execution gas used read in validation prefix")
             }
             0xf0 | 0xf5 | 0xf6 if !deploying => {
                 self.reject("code installation outside deploy frame")
@@ -293,6 +299,9 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
                 } else if let Some(slot) = interp.stack().peek(0) {
                     self.storage.insert((address, slot));
                 }
+            }
+            0x3b | 0x3c | 0x3f if !deploying => {
+                self.reject("account code read outside deploy frame")
             }
             0x3b | 0x3c | 0x3f => {
                 if let Some(word) = interp.stack().peek(0) {
@@ -390,6 +399,7 @@ mod tests {
         env::BlockEnvExt,
         ethereum::{ethereum_tx_registry, TxEnvelope},
         evm::{Database, Db, InMemoryDB},
+        precompiles::SHA256,
         registry::{FrameTransactionError, HandlerError},
         BaseEvmTypes, Precompiles, SpecId,
     };
@@ -427,6 +437,44 @@ mod tests {
         }
     }
 
+    // Runs `code` followed by an approval as the sender's VERIFY frame.
+    fn wallet_error(code: &[u8]) -> Option<&'static str> {
+        let sender = Address::repeat_byte(1);
+        let payload = TxEip8141 {
+            chain_id: 1,
+            sender,
+            frames: vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 50_000, state: 0 },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut db = InMemoryDB::default();
+        let wallet = [code, &[op::PUSH1, 3, op::PUSH0, op::PUSH0, op::APPROVE]].concat();
+        for (address, code) in [(sender, wallet), (Address::repeat_byte(2), vec![op::STOP])] {
+            db.insert_account_info(
+                &address,
+                AccountInfo::default().with_code(Bytecode::new_legacy(code.into())),
+            );
+        }
+        let mut evm = Evm::<BaseEvmTypes>::new(
+            SpecId::BOGOTA,
+            BlockEnvExt::default(),
+            ethereum_tx_registry(SpecId::BOGOTA),
+            db,
+            Precompiles::base(SpecId::BOGOTA),
+        );
+        let policy = FrameValidationPolicy::new(&payload).unwrap();
+        evm.set_inspector(FrameValidationInspector::new(sender, policy));
+        let tx = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
+        let approved = evm.validate_frame_prefix(&tx, 1).is_ok_and(|result| result.sender_approved);
+        let error = evm.clear_inspector_as::<FrameValidationInspector>().unwrap().error();
+        assert_eq!(approved, error.is_none());
+        error
+    }
+
     #[test]
     fn dependency_database_failure_preserves_source() {
         let sender = Address::repeat_byte(1);
@@ -450,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_environment_reads_and_requires_immediate_call_after_gas() {
+    fn rejects_environment_reads_and_requires_immediate_staticcall_after_gas() {
         for opcode in [
             0x31,
             0x3a,
@@ -484,33 +532,69 @@ mod tests {
             assert_eq!(inspector.error(), Some(reason), "opcode {opcode:#x}");
             assert_eq!(interp.result(), Err(InstrStop::Revert));
         }
-        for next in [0xf1, 0xf2, 0xf4, 0xfa, 0x00, 0x50] {
-            let mut inspector = FrameValidationInspector::new(Address::ZERO, policy());
+        for (next, deploy, expected) in [
+            (op::STATICCALL, false, None),
+            (op::CALL, false, Some("GAS must immediately precede a STATICCALL")),
+            (op::CALLCODE, false, Some("GAS must immediately precede a STATICCALL")),
+            (op::DELEGATECALL, false, Some("GAS must immediately precede a STATICCALL")),
+            (op::POP, false, Some("GAS must immediately precede a STATICCALL")),
+            (op::CALL, true, None),
+            (op::POP, true, Some("GAS must immediately precede a call")),
+        ] {
+            let mut policy = policy();
+            policy.deploy_index = deploy.then_some(0);
+            let mut inspector = FrameValidationInspector::new(Address::ZERO, policy);
+            inspector.current_frame = Some(0);
             let message = Message::<BaseEvmTypes> {
                 code: Bytecode::new_legacy(Bytes::from(vec![0x5a, next])),
                 ..Default::default()
             };
             let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
             inspector.step(&mut interp);
-            assert_eq!(
-                inspector.error(),
-                (!matches!(next, 0xf1 | 0xf2 | 0xf4 | 0xfa))
-                    .then_some("GAS must immediately precede a call")
-            );
+            assert_eq!(inspector.error(), expected, "next {next:#x}, deploy {deploy}");
         }
     }
 
     #[test]
-    fn proof_frames_may_observe_their_own_gas_without_a_following_call() {
-        let mut inspector = FrameValidationInspector::new(Address::ZERO, policy());
-        inspector.current_proof = true;
-        let message = Message::<BaseEvmTypes> {
-            code: Bytecode::new_legacy(Bytes::from_static(&[0x5a, 0x50, 0x00])),
-            ..Default::default()
+    fn sender_verification_only_calls_stateless_precompiles() {
+        let sha256 = SHA256::<BaseEvmTypes>().address();
+        let ecrecover = SECP256K1_ECRECOVER::<BaseEvmTypes>().address();
+        let contract = Address::repeat_byte(2);
+        let call = |opcode, target: Address| {
+            // CALL and CALLCODE take a zero value as a fifth zero operand.
+            let mut code = vec![op::PUSH0; if opcode < op::DELEGATECALL { 5 } else { 4 }];
+            code.push(op::PUSH20);
+            code.extend_from_slice(target.as_slice());
+            code.extend([op::PUSH2, 0x03, 0xe8, opcode, op::POP]);
+            code
         };
-        let mut interp = Interpreter::<BaseEvmTypes>::new(&message);
-        inspector.step(&mut interp);
-        assert_eq!(inspector.error(), None);
+        let mut staticcall_with_gas = vec![op::PUSH0; 4];
+        staticcall_with_gas.extend([op::PUSH1, 2, op::GAS, op::STATICCALL, op::POP]);
+
+        let other_call = Some("call other than STATICCALL outside deploy frame");
+        let target = Some("STATICCALL to other than a stateless precompile");
+        let code_read = Some("account code read outside deploy frame");
+        for (code, expected) in [
+            (vec![], None),
+            (staticcall_with_gas, None),
+            (call(op::STATICCALL, sha256), None),
+            (call(op::STATICCALL, contract), target),
+            (call(op::STATICCALL, ecrecover), target),
+            (call(op::CALL, sha256), other_call),
+            (call(op::CALLCODE, sha256), other_call),
+            (call(op::DELEGATECALL, sha256), other_call),
+            (vec![op::ADDRESS, op::EXTCODESIZE, op::POP], code_read),
+            (vec![op::ADDRESS, op::EXTCODEHASH, op::POP], code_read),
+            (vec![op::PUSH0, op::PUSH0, op::PUSH0, op::ADDRESS, op::EXTCODECOPY], code_read),
+            // Selector 1 reads the execution gas limit of frame 0.
+            (vec![op::PUSH1, 1, op::PUSH0, op::FRAMEPARAM, op::POP], None),
+            (
+                vec![op::PUSH1, 0x0a, op::PUSH0, op::FRAMEPARAM, op::POP],
+                Some("execution gas used read in validation prefix"),
+            ),
+        ] {
+            assert_eq!(wallet_error(&code), expected, "code {code:02x?}");
+        }
     }
 
     #[test]
@@ -773,13 +857,10 @@ mod tests {
                     db,
                     Precompiles::base(spec),
                 );
-                for proof in [false, true] {
-                    let mut inspector = FrameValidationInspector::new(sender, policy());
-                    inspector.current_proof = proof;
-                    assert!(inspector.check_code(&mut evm, address, false, entry));
-                    assert_eq!(inspector.error(), None);
-                    assert_eq!(inspector.dependencies().code, vec![address]);
-                }
+                let mut inspector = FrameValidationInspector::new(sender, policy());
+                assert!(inspector.check_code(&mut evm, address, false, entry));
+                assert_eq!(inspector.error(), None);
+                assert_eq!(inspector.dependencies().code, vec![address]);
             }
         }
     }
